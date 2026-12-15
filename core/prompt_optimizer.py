@@ -27,8 +27,52 @@ MAX_OPTIMIZER_RESPONSE_BYTES = 256 * 1024
 
 
 class PromptOptimizer:
+    _NO_PEOPLE_PATTERN = re.compile(
+        r"无人|没有人|不(?:要|得|能)?出现(?:任何)?(?:人|人物|角色)|不要人物|不要人像|"
+        r"纯(?:食物|静物|风景|房间|室内|场景)|只(?:拍|要)(?:食物|静物|景物)|"
+        r"\b(?:no people|no person|without people|without a person|empty room)\b",
+        re.IGNORECASE,
+    )
+    _PEOPLE_REQUEST_PATTERN = re.compile(
+        r"人物|人像|角色|女孩|女生|女人|男性|男人|男孩|小孩|儿童|老人|少女|少年|"
+        r"模特|厨师|店员|顾客|路人|摄影师|自拍|合影|(?:一个|一名|一位|两名|几名|一群)人|"
+        r"(?:她|他)(?:在|正|正在|做|穿|站|坐|躺|拿|看|笑|走|跑|吃|喝|端|切|炒|煮|拍|出镜)|"
+        r"(?:鲸鲸|大肥鱼|助理|本人)(?:本人)?(?:在|正|正在|出镜|站|坐|穿|拿|端|切|炒|煮)|"
+        r"我(?:在|正|要|穿|站|坐|躺)|手部|手拿|一只手|双手|手臂|胳膊|"
+        r"\b(?:person|people|portrait|selfie|girl|woman|man|boy|child|human|character|"
+        r"model|chef|waiter|bystander|she|he|her|his)\b",
+        re.IGNORECASE,
+    )
+    _ADDED_PEOPLE_PATTERN = re.compile(
+        r"(?:一名|一个|一位|年轻的?|年迈的?)?(?:女孩|女生|女人|男人|男孩|人物|角色|厨师|店员|顾客|路人)|"
+        r"(?:她|他)(?:在|正|正在|做|穿|站|坐|躺|拿|看|笑|走|跑|吃|喝|端|切|炒|煮|拍)|"
+        r"(?:脸|面孔|人脸|双手|一只手|手臂|胳膊)(?:出现在|伸入|进入|位于|靠近|拿着|端着)|"
+        r"\b(?:a|an|the|young|old|adult)\s+(?:young\s+|old\s+)?"
+        r"(?:woman|man|girl|boy|person|human|character|chef|cook|waiter|bystander)\b|"
+        r"\b(?:she|he|her|his)\b",
+        re.IGNORECASE,
+    )
+
     def __init__(self, config: PluginConfig):
         self.config = config
+
+    @classmethod
+    def _request_allows_people(cls, prompt: str) -> bool:
+        text = str(prompt or "")
+        if cls._NO_PEOPLE_PATTERN.search(text):
+            return False
+        return bool(cls._PEOPLE_REQUEST_PATTERN.search(text))
+
+    @classmethod
+    def _optimizer_added_people(cls, prompt: str) -> bool:
+        text = str(prompt or "")
+        text = re.sub(
+            r"\b(?:no|without)\s+(?:people|person|human|character)s?\b",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        return bool(cls._ADDED_PEOPLE_PATTERN.search(text))
 
     async def optimize(self, raw_action: str, count: int = 1, session: Optional[aiohttp.ClientSession] = None, has_reference: bool = False, selfie: bool = False, external_camera: bool = False) -> list:
         if not getattr(self.config, "enable_optimizer", True):
@@ -64,12 +108,25 @@ class PromptOptimizer:
         if custom_prompt and re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", custom_prompt):
             custom_style_hint = "the custom visual style described by the user, translated into natural English"
 
-        universal_quality_guardrails = (
-            "single coherent image, physically plausible perspective, natural proportions, believable camera distance, "
-            "realistic hands and fingers, no extra limbs, no warped joints, no broken anatomy, no duplicated face, "
-            "no doll-like symmetry, no waxy skin, no plastic skin, no excessive skin roughness, no excessive smoothing, "
-            "no greasy shine, no metallic reflections on skin, no over-sharpened pores, no HDR look, no surreal artifacts"
-        )
+        # 普通生图没有人物、也没有人物参考图时，副脑只能优化原有主体，不能凭空加人。
+        # 自拍与改图请求仍允许保留参考图里的人物。
+        _allow_people = bool(selfie or has_reference or self._request_allows_people(raw_action))
+
+        if _allow_people:
+            universal_quality_guardrails = (
+                "single coherent image, physically plausible perspective, natural proportions, believable camera distance, "
+                "realistic hands and fingers, no extra limbs, no warped joints, no broken anatomy, no duplicated face, "
+                "no doll-like symmetry, no waxy skin, no plastic skin, no excessive skin roughness, no excessive smoothing, "
+                "no greasy shine, no metallic reflections on skin, no over-sharpened pores, no HDR look, no surreal artifacts"
+            )
+        else:
+            universal_quality_guardrails = (
+                "single coherent image, physically plausible perspective, accurate object count, believable scale and distance, "
+                "natural materials and textures, no duplicated objects, no warped geometry, no floating items, "
+                "no unrequested foreground or background subjects, no person, no human figure, no character, "
+                "no face, no hand, no arm, no reflection or silhouette of a person, no text, no watermark, "
+                "no HDR look, no surreal artifacts"
+            )
 
         # 五大黄金预设矩阵
         STYLE_PRESETS = {
@@ -109,6 +166,15 @@ class PromptOptimizer:
                 "camera": "polished 2D illustration, clean linework, refined cel shading, high resolution, balanced composition",
                 "quality": "avoid extra fingers, duplicated limbs, inconsistent eye direction, broken perspective, messy line artifacts"
             },
+            "日系插画+真实背景": {
+                "role": "a hybrid art director who combines a 2D Japanese anime character illustration with a photographic real-world background, keeping the two rendering styles cleanly separated",
+                "subject": "the main character is the exact person from the attached reference, drawn as a high-quality 2D Japanese anime illustration: clean lineart, flat cel-shaded colors with soft two-tone shadows, large expressive anime eyes, simplified but consistent facial features, stylized hair with clear highlight bands, slim anime proportions. NEVER photorealistic skin, NEVER 3D or CGI or semi-realistic rendering on the character. Even if the request says realistic or photorealistic, the character stays 2D anime, and that word applies only to the environment",
+                "clothing": "the outfit named in the request, drawn in the same anime style: clean outlines, cel-shaded folds, flat color blocks with two-tone shadow; never reuse the reference garment when the request names an outfit",
+                "environment": "the requested real-world scene shot photographically: true materials, natural wear, correct object scale, believable perspective, authentic depth of field, real textures and real light; never an anime or painted background",
+                "lighting": "photographic lighting on the scene with consistent direction and natural shadow falloff; the anime character is lit to match the scene: same light direction and color temperature, soft cel-shaded shadows on the character, subtle rim light so she sits naturally in the photo",
+                "camera": "composite image: the character is flat cel-shaded 2D anime illustration, the background and every object around her are real photography; clean lineart on the character with edges integrated into the photograph rather than pasted, photographic 35mm framing with natural sensor grain only in the background",
+                "quality": "strict subject and count fidelity, keep the two styles separate (character = 2D anime, environment = photograph), no mixing, no photorealistic skin on the character, no 3D or CGI look, no anime-style background"
+            },
             "3D 潮玩盲盒": {
                 "role": "an expert 3D character modeler and product photography prompt engineer",
                 "subject": "cute collectible blind-box figure, chibi proportions, appealing face, clean sculpt, consistent toy anatomy, smooth resin or vinyl material",
@@ -134,39 +200,48 @@ class PromptOptimizer:
         else:
             style_data = STYLE_PRESETS.get(style_choice, STYLE_PRESETS["手机日常原生感"])
 
-        # [patched] 有参考图时锁定人物外观，禁止副脑另编长相
         _ref_rule = ""
+        _rno = 7
+        if not _allow_people:
+            _ref_rule += (
+                "\n7. SUBJECT FIDELITY: the user did not request any person or character. "
+                "Do not add a person, human figure, character, cook, photographer, bystander, "
+                "reflection, silhouette, face, hand, arm, or other body part anywhere in the image. "
+                "Keep the requested food, objects, animals, room, landscape, or scenery as the only subjects. "
+                "Do not infer an unseen owner, maker, or observer, and leave clothing and human pose fields empty."
+            )
+            _rno = 8
         if has_reference:
-            style_data = dict(style_data)
-            style_data["subject"] = (
-                "the character must match the attached reference image exactly: preserve the same hair color, "
-                "hairstyle, eye color, outfit and body proportions as the reference, "
-                "do not redesign or substitute a different-looking character"
+            _ref_rule += (
+                "\n7. REFERENCE LOOK: an attached reference image defines who this character is. "
+                "Keep her hair colour, hairstyle and eye colour exactly as shown in the reference — "
+                "do not recolour, restyle, shorten or lengthen the hair, and do not change the eye colour. "
+                "Clothing follows the request: when the request names an outfit, use exactly that outfit and "
+                "do not reuse the reference garment; only when the request says nothing about clothing may you keep the reference outfit. "
+                "Pose, lighting and background follow the request as well. "
+                "Keep the face and build recognisably the same person, not a different character. "
+                "IMPORTANT: the reference is a character sheet on a plain backdrop. Its blank background, "
+                "panel layout, detail cells and floating pose are NOT part of the character design — "
+                "never copy them into the output. Always build the full scene the request describes, "
+                "with a real environment, perspective and light."
             )
-            _ref_rule = (
-                "\n7. REFERENCE LOCK: Character reference images are attached to this request. "
-                "In subject_appearance, state that the character must match the attached reference exactly. "
-                "Do NOT invent hair color, eye color, hairstyle, outfit or body type that contradicts the reference. "
-                "If the user's action involves another person and extra reference images are attached, "
-                "that person must also match their own reference image. "
-                "Do NOT assign gender, age, hair color, hairstyle or clothing to any additional person; "
-                "refer to them only as 'the other person shown in the reference images'. "
-                "If the user's action already named a gender or look for that person, ignore it "
-                "and follow the reference image instead."
-            )
+            _rno = 8
 
         # [patched] 自拍模式：自拍镜头的物理限制，禁止全身/第三人视角
         if selfie:
             _ref_rule += (
-                "\n8. SELFIE MODE: this image is a front-facing phone selfie taken by the character herself, "
+                f"\n{_rno}. SELFIE MODE: this image is a front-facing phone selfie taken by the character herself, "
                 "camera held at arm's length. Frame at most from head to thighs — a selfie camera cannot capture "
                 "a full body from head to shoes, so never write a full-body framing. "
                 "Do NOT show the phone from behind or from a third-person angle, "
                 "and never imply that someone else is holding the camera. "
-                "Draw exactly two arms and two hands, both belonging to the character: "
-                "no hand or forearm reaching toward the lens, no arm entering from outside the frame, "
-                "no third arm, and no other person's limb anywhere in the image. "
-                "Keep both visible arms clear of her own torso, skirt and hair so nothing intersects, "
+                "HAND COUNT: the image contains exactly TWO hands and TWO arms, both belonging to the character. "
+                "One hand holds the phone and may extend toward the lens — that is allowed and expected; "
+                "the other hand must do nothing complicated: hanging at her side, resting on her lap, "
+                "or lying on a nearby surface. "
+                "Never draw a third hand, a duplicated forearm, a spare hand near the phone, "
+                "or any limb entering from outside the frame, and never add another person's hand. "
+                "Keep both arms clear of her own torso, skirt and hair so nothing intersects, "
                 "clips through, or merges into the clothing. "
                 "If the user asked for a full-body shot, keep it a normal selfie framing instead "
                 "and do not invent a photographer."
@@ -174,7 +249,7 @@ class PromptOptimizer:
         # [patched] 明确由别人/三脚架持机：允许全身，且不要画成自己举手机
         elif external_camera:
             _ref_rule += (
-                "\n8. EXTERNAL CAMERA: in this image the camera is not held by the character. "
+                f"\n{_rno}. EXTERNAL CAMERA: in this image the camera is not held by the character. "
                 "It was handed to another person or mounted on a tripod, so a full-body framing "
                 "(head to shoes) is allowed and encouraged when the user asks for it. "
                 "Compose from a third-person / observer viewpoint at normal eye level or slightly below. "
@@ -229,7 +304,7 @@ OUTPUT FORMAT:
         payload = {
             "model": self.config.optimizer_model or provider.model,
             "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": raw_action}],
-            "max_tokens": 4000 if count > 1 else 2500,
+            "max_tokens": 12000 if count > 1 else 8000,
             "temperature": 0.8,
             "response_format": {"type": "json_object"}
         }
@@ -361,8 +436,21 @@ OUTPUT FORMAT:
                                     if val and isinstance(val, str):
                                         parts.append(val.strip())
 
-                                master_prompt = f"{anti_collage}, " + ", ".join(parts)
-                                master_prompt = re.sub(r'\s+', ' ', master_prompt)
+                                # [patched] 保留字段分段：出图模型读多段比读一整行逗号更准，
+                                # 也避免把用户写好的结构压平成一串。
+                                master_prompt = anti_collage + "\n\n" + "\n\n".join(parts)
+                                master_prompt = re.sub(r'[ \t]+', ' ', master_prompt)
+                                if not _allow_people and self._optimizer_added_people(master_prompt):
+                                    logger.warning(
+                                        "⚠️ [副脑] 原请求未要求人物，但优化结果新增了人物；"
+                                        "已丢弃该结果并回退到无人画面提示词。"
+                                    )
+                                    master_prompt = (
+                                        raw_action.strip()
+                                        + "\n\nNo people, no person, no human figure, no character, "
+                                        "no face, no hand, no arm, no reflection, no silhouette, "
+                                        "and no other human body part anywhere in the image."
+                                    )
                                 results.append(master_prompt)
 
                         while len(results) < count:

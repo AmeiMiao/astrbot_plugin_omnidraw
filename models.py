@@ -40,6 +40,10 @@ class ProviderConfig:
     model: str
     timeout: float
     default_size: str = ""
+    default_quality: str = ""
+    default_background: str = ""
+    default_output_format: str = ""
+    default_params: str = ""
     available_models: List[str] = field(default_factory=list)
 
     @property
@@ -95,6 +99,11 @@ class PluginConfig:
     max_cache_size_mb: int
     optimizer_style: str
     optimizer_custom_prompt: str
+    enable_chibi: bool
+    chibi_ref_image: str
+    chibi_keywords: List[str]
+    chibi_prompt: str
+    chibi_base_prompt: str
     draw_pending_message: str
     selfie_pending_message: str
     draw_error_message: str
@@ -156,6 +165,34 @@ class PluginConfig:
         persona_conf["persona_name"] = active_persona.name
         persona_conf["persona_base_prompt"] = active_persona.base_prompt
         persona_conf["persona_ref_image"] = list(active_persona.ref_images)
+
+        # chibi 设置挂在 persona_config 下；兼容旧版本写在顶层的 chibi_config
+        _legacy_chibi = config_dict.pop("chibi_config", None)
+        chibi_conf = persona_conf.get("chibi_config")
+        if not isinstance(chibi_conf, dict):
+            chibi_conf = dict(_legacy_chibi) if isinstance(_legacy_chibi, dict) else {}
+            persona_conf["chibi_config"] = chibi_conf
+        enable_chibi = _to_bool(chibi_conf.get("enable_chibi", False), False)
+        chibi_ref_image = str(chibi_conf.get("chibi_ref_image", "") or "").strip()
+        chibi_keywords = [
+            item
+            for item in re.split(r"[\s,，;；]+", str(chibi_conf.get("chibi_keywords", "") or ""))
+            if item
+        ]
+        if not chibi_keywords:
+            chibi_keywords = [
+                "Q版", "q版", "chibi", "二头身", "三头身", "四头身",
+                "迷你版", "小小只", "萌版", "团子",
+            ]
+        chibi_prompt = str(
+            chibi_conf.get("chibi_prompt", "") or ""
+        ).strip() or "Q-version chibi proportions, about two heads tall, big head and small body, rounded and cute"
+        chibi_base_prompt = str(chibi_conf.get("chibi_base_prompt", "") or "").strip()
+        chibi_conf["enable_chibi"] = enable_chibi
+        chibi_conf["chibi_ref_image"] = chibi_ref_image
+        chibi_conf["chibi_keywords"] = ",".join(chibi_keywords)
+        chibi_conf["chibi_prompt"] = chibi_prompt
+        chibi_conf["chibi_base_prompt"] = chibi_base_prompt
 
         chains = {
             "text2img": _parse_chain(router_conf.get("chain_text2img", "node_1")),
@@ -281,6 +318,11 @@ class PluginConfig:
             max_cache_size_mb=max_cache_size_mb,
             optimizer_style=optimizer_style,
             optimizer_custom_prompt=str(opt_conf.get("optimizer_custom_prompt", "")),
+            enable_chibi=enable_chibi,
+            chibi_ref_image=chibi_ref_image,
+            chibi_keywords=chibi_keywords,
+            chibi_prompt=chibi_prompt,
+            chibi_base_prompt=chibi_base_prompt,
             draw_pending_message=draw_pending_message,
             selfie_pending_message=selfie_pending_message,
             draw_error_message=draw_error_message,
@@ -390,6 +432,25 @@ def _normalize_api_type(value: Any, is_video: bool) -> str:
     return APIType.OPENAI_IMAGE
 
 
+def _merge_provider_default_params(raw_provider: Dict[str, Any]) -> str:
+    """节点默认参数串；旧版本的单字段（尺寸/画质/背景/格式）会折叠进来。"""
+    explicit = _normalize_optional_text(raw_provider.get("default_params", ""))
+    if explicit:
+        return explicit
+    pairs = []
+    legacy = (
+        ("size", raw_provider.get("default_size", raw_provider.get("default_resolution", ""))),
+        ("quality", raw_provider.get("default_quality", "")),
+        ("background", raw_provider.get("default_background", "")),
+        ("output_format", raw_provider.get("default_output_format", "")),
+    )
+    for parameter, value in legacy:
+        text = _normalize_optional_text(value)
+        if text:
+            pairs.append("--%s %s" % (parameter, text))
+    return ", ".join(pairs)
+
+
 def _build_provider_config(raw_provider: Any, is_video: bool) -> ProviderConfig:
     if not isinstance(raw_provider, dict):
         raw_provider = {}
@@ -428,6 +489,10 @@ def _build_provider_config(raw_provider: Any, is_video: bool) -> ProviderConfig:
             maximum=3600.0,
         ),
         default_size=_normalize_optional_text(raw_provider.get("default_size", raw_provider.get("default_resolution", ""))),
+        default_quality=_normalize_optional_text(raw_provider.get("default_quality", "")),
+        default_background=_normalize_optional_text(raw_provider.get("default_background", "")),
+        default_output_format=_normalize_optional_text(raw_provider.get("default_output_format", "")),
+        default_params=_merge_provider_default_params(raw_provider),
         available_models=available_models,
     )
 
@@ -445,6 +510,7 @@ def _normalize_provider_configs(config_dict: Dict[str, Any], key: str, is_video:
         raw_provider["api_type"] = provider.api_type
         raw_provider["model"] = provider.model
         raw_provider["available_models"] = list(provider.available_models)
+        raw_provider["default_params"] = provider.default_params
         normalized_raw.append(raw_provider)
         providers.append(provider)
     config_dict[key] = normalized_raw

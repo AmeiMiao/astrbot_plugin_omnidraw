@@ -49,10 +49,10 @@ const mockConfig = {
     router_config: { chain_text2img: "node_1", chain_selfie: "node_1", chain_video: "video_node_1" },
     presets: ["写真:daily smartphone portrait --size 1024x1024"],
     providers: [
-        { id: "node_1", api_type: "openai_image", base_url: "https://api.example.com/v1", model: "gpt-image-2.6-flare", available_models: ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"], timeout: 120, default_size: "", api_keys: "" }
+        { id: "node_1", api_type: "openai_image", base_url: "https://api.example.com/v1", model: "gpt-image-2.6-flare", available_models: ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"], timeout: 120, default_params: "", api_keys: "" }
     ],
     video_providers: [
-        { id: "video_node_1", api_type: "async_task", base_url: "https://api.example.com/v1", model: "veo", available_models: ["veo"], timeout: 300, default_size: "", api_keys: "" }
+        { id: "video_node_1", api_type: "async_task", base_url: "https://api.example.com/v1", model: "veo", available_models: ["veo"], timeout: 300, default_size: "", default_params: "", api_keys: "" }
     ],
     verbose_report: false,
     show_generation_time: false,
@@ -486,6 +486,53 @@ function bindPersonaFields() {
     const active = getActivePersona();
     byId("persona_name").value = active.persona_name || "默认助理";
     byId("persona_prompt").value = active.persona_base_prompt || "";
+}
+
+const defaultChibiConfig = {
+    enable_chibi: false,
+    chibi_ref_image: "",
+    chibi_keywords: "Q版,q版,chibi,二头身,三头身,四头身,迷你版,小小只,萌版,团子",
+    chibi_prompt: "Q-version chibi proportions, about two heads tall, big head and small body, rounded and cute",
+    chibi_base_prompt: ""
+};
+
+function normalizeChibiConfig(raw) {
+    const source = raw && typeof raw === "object" ? raw : {};
+    const keywords = Array.isArray(source.chibi_keywords)
+        ? source.chibi_keywords.join(",")
+        : String(source.chibi_keywords || "").trim();
+    return {
+        ...source,
+        enable_chibi: source.enable_chibi === true || source.enable_chibi === "true" || source.enable_chibi === 1,
+        chibi_ref_image: String(source.chibi_ref_image || ""),
+        chibi_keywords: keywords || defaultChibiConfig.chibi_keywords,
+        chibi_prompt: String(source.chibi_prompt || "").trim() || defaultChibiConfig.chibi_prompt,
+        chibi_base_prompt: String(source.chibi_base_prompt || "")
+    };
+}
+
+function bindChibiFields() {
+    const chibi = normalizeChibiConfig(state.persona_config.chibi_config);
+    state.persona_config.chibi_config = chibi;
+    const enable = byId("chibi_enable");
+    if (!enable) return;
+    enable.checked = Boolean(chibi.enable_chibi);
+    byId("chibi_ref_image").value = chibi.chibi_ref_image || "";
+    byId("chibi_keywords").value = chibi.chibi_keywords || "";
+    byId("chibi_prompt").value = chibi.chibi_prompt || "";
+    byId("chibi_base_prompt").value = chibi.chibi_base_prompt || "";
+}
+
+function readChibiFields() {
+    const enable = byId("chibi_enable");
+    if (!enable) return;
+    const chibi = normalizeChibiConfig(state.persona_config.chibi_config);
+    chibi.enable_chibi = enable.checked;
+    chibi.chibi_ref_image = byId("chibi_ref_image").value.trim();
+    chibi.chibi_keywords = byId("chibi_keywords").value.trim() || defaultChibiConfig.chibi_keywords;
+    chibi.chibi_prompt = byId("chibi_prompt").value.trim() || defaultChibiConfig.chibi_prompt;
+    chibi.chibi_base_prompt = byId("chibi_base_prompt").value.trim();
+    state.persona_config.chibi_config = chibi;
 }
 
 function showToast(message, type = "success") {
@@ -1028,6 +1075,7 @@ function renderVideoProviders(index) {
     renderProviderList(true, index);
 }
 
+
 function renderProviderCard(p, i, isVideo) {
     const prefix = isVideo ? "vid" : "prov";
     const delAction = isVideo ? "del-video-provider" : "del-provider";
@@ -1088,10 +1136,18 @@ function renderProviderCard(p, i, isVideo) {
                     <label for="${prefix}-time-${i}">请求超时（秒）</label>
                     <input id="${prefix}-time-${i}" type="number" class="input-glass" value="${escapeHtml(p.timeout)}" min="1" max="3600" data-sync="${prefix}-time" data-index="${i}">
                 </div>
+                ${isVideo ? `
                 <div class="form-group">
                     <label for="${prefix}-size-${i}">默认尺寸</label>
-                    <input id="${prefix}-size-${i}" type="text" class="input-glass" value="${escapeHtml(p.default_size || "")}" placeholder="${isVideo ? "1280x720" : "留空由接口决定"}" data-sync="${prefix}-size" data-index="${i}">
+                    <input id="${prefix}-size-${i}" type="text" class="input-glass" value="${escapeHtml(p.default_size || "")}" placeholder="1280x720" data-sync="${prefix}-size" data-index="${i}">
                 </div>
+                ` : `
+                <div class="form-group full-width">
+                    <label for="${prefix}-defaults-${i}">默认参数</label>
+                    <textarea id="${prefix}-defaults-${i}" class="input-glass" rows="2" spellcheck="false" autocomplete="off" placeholder="--size 3840x2160, --quality max, --background transparent, --output_format png" data-sync="${prefix}-defaults" data-index="${i}">${escapeHtml(p.default_params || "")}</textarea>
+                    <p class="field-hint">语法与指令附加参数一致：<code>--key value</code>，逗号、分号或换行分隔，不需要的留空即可；以后要加新参数直接写在这里。生成时手动传的同名参数优先，GIF 请求不叠加静态尺寸；仅标准生图与自定义端点会带上除 size 外的参数。</p>
+                </div>
+                `}
                 <div class="form-group full-width">
                     <label for="${prefix}-keys-${i}">API Keys</label>
                     <textarea id="${prefix}-keys-${i}" class="input-glass" rows="3" spellcheck="false" autocomplete="off" data-sync="${prefix}-keys" data-index="${i}">${escapeHtml(p.api_keys)}</textarea>
@@ -1124,6 +1180,7 @@ function bindBasicFields() {
     byId("route_selfie").value = routePrimary("selfie") || "node_1";
     byId("route_video").value = routePrimary("video") || "video_node_1";
     bindPersonaFields();
+    bindChibiFields();
     byId("opt_enable").checked = normalizeBool(state.optimizer_config.enable_optimizer);
     byId("opt_astrbot").checked = normalizeBool(state.optimizer_config.use_astrbot_provider);
     const style = state.optimizer_config.optimizer_style;
@@ -1179,6 +1236,7 @@ function readBasicFields() {
     syncRouteFromHidden("selfie");
     syncRouteFromHidden("video");
     writeActivePersonaFieldsFromForm();
+    readChibiFields();
     state.optimizer_config.enable_optimizer = byId("opt_enable").checked;
     state.optimizer_config.use_astrbot_provider = byId("opt_astrbot").checked;
     state.optimizer_config.optimizer_style = byId("opt_style").value;
@@ -1494,7 +1552,7 @@ function setupEventDelegation() {
         }
         if (act === "del-preset") animateDel("presets-container", state.presets, idx, renderPresets);
         if (act === "add-provider") {
-            state.providers.push({ id: uniqueProviderId("node_", state.providers), api_type: "openai_image", base_url: "", model: "", available_models: [], api_keys: "", timeout: 60, default_size: "" });
+            state.providers.push({ id: uniqueProviderId("node_", state.providers), api_type: "openai_image", base_url: "", model: "", available_models: [], api_keys: "", timeout: 60, default_params: "" });
             renderProviders();
             renderSelectors();
             animateAdd("providers-container");
@@ -1557,7 +1615,7 @@ function setupEventDelegation() {
         if (s === "prov-id") state.providers[i].id = v;
         if (s === "prov-url") state.providers[i].base_url = v;
         if (s === "prov-time") state.providers[i].timeout = Math.min(3600, Math.max(1, parseFloat(v) || 60));
-        if (s === "prov-size") state.providers[i].default_size = v.trim();
+        if (s === "prov-defaults") state.providers[i].default_params = v.trim();
         if (s === "prov-keys") state.providers[i].api_keys = v;
         if (s === "vid-id") state.video_providers[i].id = v;
         if (s === "vid-url") state.video_providers[i].base_url = v;
@@ -1779,6 +1837,7 @@ async function init() {
                 available_models: availableModels,
                 timeout: p.timeout || p["超时时间(秒)"] || 60,
                 default_size: String(p.default_size ?? p.default_resolution ?? "").trim(),
+                default_params: String(p.default_params ?? "").trim(),
                 api_keys: normalizeTextAreaKeys(p.api_keys ?? p["API密钥"] ?? "")
             };
         });

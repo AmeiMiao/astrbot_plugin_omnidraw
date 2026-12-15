@@ -523,15 +523,22 @@ class VideoManager:
                     else:
                         elapsed = time.perf_counter() - start_time
                         logger.info(f"✅ [视频任务完成] 节点 [{provider.id}] 成功，耗时: {elapsed:.2f} 秒，准备推送给用户。")
+                        success_text = self._build_success_text(
+                            elapsed,
+                            self._effective_request_model(provider, request_kwargs),
+                            include_metadata=include_metadata,
+                        )
                         try:
-                            await event.send(event.chain_result([
-                                Plain(self._build_success_text(
-                                    elapsed,
-                                    self._effective_request_model(provider, request_kwargs),
-                                    include_metadata=include_metadata,
-                                )),
-                                Video.fromURL(video_url),
-                            ]))
+                            if success_text:
+                                try:
+                                    await event.send(event.plain_result(success_text))
+                                except Exception as text_exc:
+                                    logger.warning(
+                                        f"⚠️ 视频文字提示发送失败，继续发送视频: "
+                                        f"{self._safe_error_text(text_exc)}"
+                                    )
+                            # QQ(aiocqhttp) 要求视频段必须单独成条，不能与文字混合
+                            await event.send(event.chain_result([Video.fromURL(video_url)]))
                         except asyncio.CancelledError:
                             logger.warning("⚠️ [后台任务] 视频任务在发送成功结果时被取消。")
                             raise

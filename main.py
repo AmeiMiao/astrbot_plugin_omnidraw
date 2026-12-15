@@ -86,6 +86,7 @@ NATIVE_ACTIVE_PERSONA_FILE_PREFIX = "files/persona_config/persona_ref_image/"
 CACHE_DIR_NAMES = ("temp_images", "user_refs")
 PLUGIN_RESULT_ERROR_MAX_LENGTH = 240
 MAX_REFERENCE_IMAGES_PER_REQUEST = 14
+MAX_VIDEO_REFERENCE_IMAGES = 3  # 视频参考图上限（omni/veo 最多 3 张）
 MAX_REMOTE_REDIRECTS = 3
 MASKED_API_KEY_PREFIX = "••••"
 MAX_BACKGROUND_TASKS = 16
@@ -161,6 +162,7 @@ CONFIG_KEYS = {
     "usage_config",
     "cache_config",
     "reply_config",
+    "chibi_config",
     "verbose_report",
     "show_generation_time",
     "show_request_model",
@@ -193,7 +195,7 @@ class OmniDrawPlugin(Star):
         self._cache_cleanup_task: Optional[asyncio.Task] = None
         self._page_image_tokens: Dict[str, str] = {}
         self._page_image_lock = threading.RLock()
-        self._page_image_secret = uuid.uuid4().hex
+        self._page_image_secret = self._load_page_image_secret()
         try:
             self._event_loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -512,7 +514,11 @@ class OmniDrawPlugin(Star):
                             restored.append(unmatched_old_keys.pop(matched_index))
                     else:
                         restored.append(key)
-                provider["api_keys"] = restored
+                # _conf_schema.json declares api_keys as text (a string). Writing the
+                # list back makes the dashboard reject the whole plugin config with
+                # "expected string, got list". Join here; every reader (_api_key_lines,
+                # _split_csv_or_lines and the page textarea) already accepts both forms.
+                provider["api_keys"] = "\n".join(restored)
                 provider.pop("api_keys_configured", None)
 
     def _sync_native_active_persona_upload(self, config: Dict[str, Any]) -> None:
@@ -580,6 +586,11 @@ class OmniDrawPlugin(Star):
             return ""
         rel_ref = os.path.relpath(abs_ref, plugin_data_dir).replace("\\", "/")
         if rel_ref.startswith(NATIVE_ACTIVE_PERSONA_FILE_PREFIX):
+            return rel_ref
+        # Pages 上传的参考图落在 persona_refs/ 下，原生页的 file 字段也可能返回
+        # files/xxx.png。以前只认 files/persona_config/persona_ref_image/ 前缀，
+        # 这些图在原生配置页里回显为空，看起来就像「参考图没保存」。
+        if os.path.isfile(abs_ref):
             return rel_ref
         return ""
 
@@ -742,18 +753,39 @@ class OmniDrawPlugin(Star):
                 return True
         return False
 
+    @staticmethod
+    def _merge_dicts(base: Any, updates: Any) -> Any:
+        """深合并：updates 覆盖 base 的同名键，base 独有的键保留。"""
+        if isinstance(base, dict) and isinstance(updates, dict):
+            merged = copy.deepcopy(base)
+            for key, value in updates.items():
+                merged[key] = OmniDrawPlugin._merge_dicts(merged.get(key), value)
+            return merged
+        return copy.deepcopy(updates)
+
     def _load_initial_config(self, fallback_config: Dict[str, Any]) -> Dict[str, Any]:
         native_config = self._clean_runtime_config(dict(fallback_config)) if isinstance(fallback_config, dict) else {}
         native_has_payload = self._has_config_payload(native_config)
         persisted_config = self._clean_runtime_config(self._load_json_file(self.config_path))
         persisted_has_payload = self._has_config_payload(persisted_config)
 
-        if native_has_payload:
-            if not persisted_has_payload or self._native_config_mtime >= self._persist_config_mtime:
-                return native_config
-            return persisted_config
+        # 插件自己的持久化配置是权威来源；原生配置只作为首次安装的种子和镜像。
+        # 但如果面板刚改过原生配置（比自存档新），要采纳它——只是不能整体替换：
+        # AstrBot 有时会把原生文件重写成缺字段的默认值，整体替换会把用户设置冲掉，
+        # 所以以自存档为底、用原生覆盖同名键，原生没有的键（例如 chibi_config）保留。
+        native_mtime = getattr(self, "_native_config_mtime", None)
+        persist_mtime = getattr(self, "_persist_config_mtime", None)
+        native_is_newer = (
+            isinstance(native_mtime, (int, float))
+            and isinstance(persist_mtime, (int, float))
+            and native_mtime > persist_mtime
+        )
+        if persisted_has_payload and native_has_payload and native_is_newer:
+            return self._merge_dicts(persisted_config, native_config)
         if persisted_has_payload:
             return persisted_config
+        if native_has_payload:
+            return native_config
         if native_config:
             return native_config
         if os.path.exists(self.config_path):
@@ -876,7 +908,10 @@ class OmniDrawPlugin(Star):
             )
             persisted_candidate = False
             try:
-                candidate = self._prepare_runtime_config(native_config)
+                # 合并而不是整体替换：原生缺字段时不要冲掉自存档里的设置
+                candidate = self._prepare_runtime_config(
+                    self._merge_dicts(self.raw_config, native_config)
+                )
                 if candidate != self.raw_config:
                     self.raw_config = candidate
                     self._persist_config()
@@ -1015,6 +1050,25 @@ class OmniDrawPlugin(Star):
         except (OSError, ValueError, TypeError):
             return False
 
+    def _load_page_image_secret(self) -> str:
+        # 预览 token 由这个密钥派生。以前每次启动都随机生成，重启后旧页面上
+        # 的 ?token=... 全部失效，保存参考图时会报「预览已失效」。落盘复用即可。
+        secret_path = os.path.join(self.data_dir, ".page_image_secret")
+        try:
+            with open(secret_path, "r", encoding="utf-8") as file:
+                secret = file.read().strip()
+            if len(secret) >= 32:
+                return secret
+        except OSError:
+            pass
+        secret = uuid.uuid4().hex
+        try:
+            with open(secret_path, "w", encoding="utf-8") as file:
+                file.write(secret)
+        except OSError as exc:
+            logger.warning(f"[OmniDraw] 参考图预览密钥写入失败，重启后需刷新配置页: {exc}")
+        return secret
+
     def _local_image_preview_url(self, image_ref: str) -> str:
         abs_path = os.path.abspath(image_ref)
         token = hashlib.sha256(f"{self._page_image_secret}\0{abs_path}".encode("utf-8")).hexdigest()
@@ -1074,6 +1128,14 @@ class OmniDrawPlugin(Star):
             return refs
 
         persona_config["persona_ref_image"] = normalize_refs(persona_config.get("persona_ref_image", []))
+        # Q版参考图同样是图片路径，必须走同样的解析与安全校验；
+        # 它存的是多行文本，这里按行拆开归一化再拼回。
+        chibi_config = persona_config.get("chibi_config")
+        if isinstance(chibi_config, dict):
+            raw_chibi = str(chibi_config.get("chibi_ref_image", "") or "")
+            chibi_lines = [item.strip() for item in raw_chibi.replace("\r", "\n").split("\n") if item.strip()]
+            if chibi_lines:
+                chibi_config["chibi_ref_image"] = "\n".join(normalize_refs(chibi_lines))
         profiles = persona_config.get("profiles", [])
         if isinstance(profiles, list):
             for profile in profiles:
@@ -2684,6 +2746,26 @@ class OmniDrawPlugin(Star):
     def _format_pending_message(self, template: str, default: str, **values: Any) -> str:
         return self._format_reply_message(template, default, **values)
 
+    def _preview_default_params(self, session: Any, chain_name: str, kwargs: Any) -> Dict[str, Any]:
+        """生成前预演节点默认注入的档位；仅用于提示消息，失败不影响出图。"""
+        try:
+            preview = getattr(ChainManager(self.plugin_config, session), "preview_provider_defaults", None)
+            if not callable(preview):
+                return {}
+            return dict(preview(chain_name, kwargs) or {})
+        except Exception:
+            logger.warning("[OmniDraw] 预演节点默认参数失败，已忽略。", exc_info=True)
+            return {}
+
+    @staticmethod
+    def _format_param_count_line(total: Any, default_params: Any) -> str:
+        """「附加参数」计数行：后台节点默认注入的档位同样算作附加参数。"""
+        line = "⚙️ 附加参数：%s 个" % total
+        defaults = default_params if isinstance(default_params, dict) else {}
+        if defaults:
+            line += "（默认 %s）" % len(defaults)
+        return line
+
     def _preset_items(self) -> List[tuple]:
         presets = getattr(self.plugin_config, "presets", {}) or {}
         return [
@@ -3047,6 +3129,7 @@ class OmniDrawPlugin(Star):
         use_gif: bool = False,
         frame_count: int = 9,
         frame_duration_ms: int = 200,
+        camera: str = "",
     ) -> Dict[str, Any]:
         request_options = self._image_request_options(
             extra_params, aspect_ratio, size, use_gif, frame_count, frame_duration_ms,
@@ -3122,6 +3205,7 @@ class OmniDrawPlugin(Star):
         use_gif: bool = False,
         frame_count: int = 9,
         frame_duration_ms: int = 200,
+        camera: str = "",
     ) -> Dict[str, Any]:
         request_options = self._image_request_options(
             extra_params, aspect_ratio, size, use_gif, frame_count, frame_duration_ms,
@@ -3164,6 +3248,13 @@ class OmniDrawPlugin(Star):
                     # 硬按自拍写，模型会把「举着手机」这个动作画成一条手臂伸进画面，
                     # 结果多出一只手并和裙子穿模。见到这些词一律按支架/他人持机放开全身构图。
                     "全身", "从头到脚", "从头到鞋", "整身入镜", "全身照", "全身竖构图",
+                    # [patched] 第三人称 / 旁观视角：以前只认"谁帮我拍"，漏了"第三人称""别人视角"
+                    # 这类说法，结果被判成自拍，提示词强行要求举手机，出图必然变成自拍。
+                    "第三人称", "第三视角", "第三人视角", "别人视角", "旁人视角",
+                    "旁观视角", "客观视角", "别人拍", "别人拍的", "旁人拍",
+                    "他拍", "被拍", "抓拍", "不是自拍", "不要自拍", "别自拍",
+                    "非自拍", "不用自拍", "侧拍", "从侧面拍", "侧面视角",
+                    "手机不在", "不在镜头里", "看不到拍摄者", "定时拍摄",
                 )
                 # 这里只做正向的"持机动作"匹配，不解析否定句。
                 # 例如"不要让朋友帮我拍"仍会命中"朋友帮"。中文否定叠加嵌套从句时
@@ -3171,8 +3262,50 @@ class OmniDrawPlugin(Star):
                 # 只收"持机动作"，不收"同框的人"（朋友/同伴/一起）——
                 # 否则"和朋友一起自拍"会被判成别人持机，反而放开成第三人视角。
                 _act_text = fallback_action or ""
+
+                # Q版形象分流：开启后用触发词切换参考图，未开启则始终使用默认参考图。
+                _chibi_enabled = bool(getattr(self.plugin_config, "enable_chibi", False))
+                _chibi_keywords = tuple(getattr(self.plugin_config, "chibi_keywords", ()) or ())
+                _chibi_scope = (_act_text + " " + (getattr(event, "message_str", "") or "")).lower()
+                _want_chibi = _chibi_enabled and any(
+                    str(_kw).lower() in _chibi_scope for _kw in _chibi_keywords if str(_kw).strip()
+                )
+                if _chibi_enabled:
+                    _explicit_chibi_ref = str(getattr(self.plugin_config, "chibi_ref_image", "") or "").strip()
+                    if _explicit_chibi_ref:
+                        _chibi_refs = [
+                            item.strip()
+                            for item in re.split(r"[\r\n]+", _explicit_chibi_ref)
+                            if item.strip()
+                        ]
+                    else:
+                        def _looks_like_chibi(_p):
+                            _stem = os.path.splitext(os.path.basename(str(_p)))[0].lower()
+                            return "chibi" in _stem or bool(re.search(r"(^|[-_.])q\d*$", _stem))
+
+                        _chibi_refs = [r for r in _persona_refs if _looks_like_chibi(r)]
+                    if _chibi_refs:
+                        if _want_chibi:
+                            _persona_refs = list(_chibi_refs)
+                        else:
+                            _persona_refs = [r for r in _persona_refs if r not in _chibi_refs] or list(_persona_refs)
+                        target_refs = (_persona_refs + _extra_refs)[:MAX_REFERENCE_IMAGES_PER_REQUEST]
+                        logger.info(
+                            f"[OmniDraw] Q版形象：{'使用Q版' if _want_chibi else '使用默认'} -> "
+                            f"{[os.path.basename(str(r)) for r in _persona_refs]}"
+                        )
                 # 只要有"别人/他物持机"的信号，就放开全身构图；否则一律按自拍处理。
-                _has_external_camera = any(h in _act_text for h in _external_camera_hints)
+                # [patched] 除画师写的 action 外，也看主人原话，避免 worker 改写时把
+                # 「别人视角」「第三人称」这类关键信息丢掉
+                _cam_text = _act_text + " " + (getattr(event, "message_str", "") or "")
+                _cam_flag = str(camera or "").strip().lower()
+                if _cam_flag in ("external", "third", "third_person", "thirdperson", "third_person_view", "他人", "别人", "他拍", "旁观"):
+                    _has_external_camera = True
+                elif _cam_flag in ("selfie", "first", "first_person", "firstperson", "自己", "自拍"):
+                    _has_external_camera = False
+                else:
+                    # 模型没表态时，才退回关键词兜底
+                    _has_external_camera = any(h in _cam_text for h in _external_camera_hints)
                 _is_self_shot = not _has_external_camera
                 optimized_actions = [fallback_action] * count if gif_requested else await self.prompt_optimizer.optimize(
                     fallback_action, count, session=session,
@@ -3194,7 +3327,7 @@ class OmniDrawPlugin(Star):
                     # 这里按规范化后的路径确认它确实存在才删，处理失败的极端情况仍保留兜底。
                     _safe_ref_set = {os.path.abspath(str(ref)) for ref in safe_refs}
                     for optimized_action in optimized_actions:
-                        final_prompt, kwargs = self.persona_manager.build_persona_prompt(optimized_action)
+                        final_prompt, kwargs = self.persona_manager.build_persona_prompt(optimized_action, chibi=_want_chibi)
                         if safe_refs:
                             kwargs["user_refs"] = safe_refs
                             _persona_first = kwargs.get("persona_ref")
@@ -3721,7 +3854,9 @@ class OmniDrawPlugin(Star):
                 kwargs.update(extra_kwargs)
                 kwargs = self._sanitize_generation_kwargs(kwargs)
                 prompt = self._build_preset_generation_prompt(base_prompt, extra_prompt)
-                param_count = len(kwargs)
+                default_params = self._preview_default_params(session, "text2img", kwargs)
+                user_param_count = len(kwargs)
+                param_count = user_param_count + len(default_params)
                 if safe_refs:
                     kwargs["user_refs"] = safe_refs
                 leased_paths = self._lease_cache_paths(safe_refs)
@@ -3733,10 +3868,12 @@ class OmniDrawPlugin(Star):
                     prompt=prompt,
                     ref_count=len(safe_refs),
                     param_count=param_count,
+                    user_param_count=user_param_count,
+                    default_param_count=len(default_params),
                     persona_name=self.plugin_config.persona_name,
                 )
                 if self.plugin_config.verbose_report:
-                    msg += f"\n📝 宏对应提示词: {prompt}\n⚙️ 附加参数：{param_count} 个"
+                    msg += f"\n📝 宏对应提示词: {prompt}\n{self._format_param_count_line(param_count, default_params)}"
                     if extra_prompt:
                         msg += f"\n➕ 追加规则：{extra_prompt}"
                     msg += f"\n🖼️ 实际参考图：{len(safe_refs)} 张"
@@ -3842,7 +3979,9 @@ class OmniDrawPlugin(Star):
                         "根据参考图生成连贯的 GIF 动图，保持主体一致并呈现自然动作。"
                         if is_gif_request(kwargs) else "根据参考图生成一张自然、清晰、符合原图语义的图片。"
                     )
-                param_count = len(kwargs)
+                default_params = self._preview_default_params(session, "text2img", kwargs)
+                user_param_count = len(kwargs)
+                param_count = user_param_count + len(default_params)
                 if safe_refs:
                     kwargs["user_refs"] = safe_refs
                 leased_paths = self._lease_cache_paths(safe_refs)
@@ -3854,10 +3993,12 @@ class OmniDrawPlugin(Star):
                     prompt=prompt,
                     ref_count=len(safe_refs),
                     param_count=param_count,
+                    user_param_count=user_param_count,
+                    default_param_count=len(default_params),
                     persona_name=self.plugin_config.persona_name,
                 )
                 if self.plugin_config.verbose_report:
-                    msg += f"\n📝 最终提示词: {prompt}\n⚙️ 附加参数：{param_count} 个\n🖼️ 实际参考图：{len(safe_refs)} 张"
+                    msg += f"\n📝 最终提示词: {prompt}\n{self._format_param_count_line(param_count, default_params)}\n🖼️ 实际参考图：{len(safe_refs)} 张"
                 pending_result = await self._send_plain_message(event, msg)
                 if pending_result is not None:
                     yield pending_result
@@ -3931,6 +4072,10 @@ class OmniDrawPlugin(Star):
                         extra_kwargs.pop("persona_ref", None)
                 leased_paths = self._lease_cache_paths(safe_refs)
 
+                chain_to_use = "selfie" if self.plugin_config.chains.get("selfie") else "text2img"
+                default_params = self._preview_default_params(session, chain_to_use, extra_kwargs)
+                user_param_count = len(kwargs)
+                param_count = user_param_count + len(default_params)
                 msg = self._format_pending_message(
                     self.plugin_config.selfie_pending_message,
                     DEFAULT_SELFIE_PENDING_MESSAGE,
@@ -3938,17 +4083,18 @@ class OmniDrawPlugin(Star):
                     prompt=final_prompt,
                     user_input=user_input,
                     ref_count=len(safe_refs),
-                    param_count=len(kwargs),
+                    param_count=param_count,
+                    user_param_count=user_param_count,
+                    default_param_count=len(default_params),
                     persona_name=self.plugin_config.persona_name,
                 )
                 if self.plugin_config.verbose_report:
-                    msg += f"\n📝 构建提示词: {final_prompt}\n⚙️ 附加参数：{len(kwargs)} 个\n🖼️ 实际参考图：{len(safe_refs)} 张"
+                    msg += f"\n📝 构建提示词: {final_prompt}\n{self._format_param_count_line(param_count, default_params)}\n🖼️ 实际参考图：{len(safe_refs)} 张"
                 pending_result = await self._send_plain_message(event, msg)
                 if pending_result is not None:
                     yield pending_result
 
                 try:
-                    chain_to_use = "selfie" if self.plugin_config.chains.get("selfie") else "text2img"
                     chain_manager = ChainManager(self.plugin_config, session)
                     result = await chain_manager.run_chain_with_metadata(chain_to_use, final_prompt, **extra_kwargs)
                 finally:
@@ -4027,7 +4173,9 @@ class OmniDrawPlugin(Star):
     async def tool_generate_selfie(
         self,
         event: AstrMessageEvent,
-        action: str,
+        action: str = "",
+        prompt: str = "",
+        camera: str = "",
         count: int = 1,
         aspect_ratio: str = "",
         size: str = "",
@@ -4040,10 +4188,14 @@ class OmniDrawPlugin(Star):
     ) -> str:
         """
         以此 AI 助理的固定人设拍摄自拍或生成角色 GIF 动图。
+        【何时用】只有当画面里必须有助理本人出镜（自拍、对镜拍、举着手机拍自己、角色 GIF）时才用这个工具。
+        【何时不要用】用户让你「拍一张桌子 / 窗户 / 房间 / 天空 / 街景 / 食物 / 桌上的东西」但画面里不需要你本人时，属于静物或场景照，必须改用 generate_image，不要把自己塞进画面，也不要写成"她举着手机拍某某"。
         用户要求眨眼、挥手等动态自拍或 GIF 时自主设 use_gif=true，并在 action 描述连续动作。
         GIF 需要已配置且有 GIF 预览权限的 gpt-image-2.6-sunburst/flare Images 节点；不可用时报告原因，不伪装静态图。
         Args:
             action (string): 动作、姿态、服装、场景或画面描述。
+            prompt (string): action 的兼容别名，只在 action 为空时使用；正常请写 action。
+            camera (string): 谁在拿相机。她本人举机对着自己拍填 selfie；别人帮她拍、支架定时拍、第三人称旁观视角填 external；拿不准就留空，插件会按画面描述自己判断。
             count (int): 需要生成的图片数量。默认为 1。
             aspect_ratio (string): [已弃用] 宽高比例，例如 1:1、3:4、9:16、16:9；OpenAI 标准通道会按比例换算为 size，请优先直接传 size。
             size (string): 分辨率或尺寸参数，例如 1024x1024。
@@ -4054,6 +4206,7 @@ class OmniDrawPlugin(Star):
             frame_count (int): use_gif=true 时的帧数，2 至 16，默认 9；count 是 GIF 文件数量而非帧数。
             frame_duration_ms (int): use_gif=true 时每帧间隔毫秒，20 至 2000，默认 200。模型按 10ms 取整。
         """
+        action = str(action or "").strip() or str(prompt or "").strip()
         event = self._unwrap_tool_event(event)
         permission_error = self._permission_denied_message(event)
         if permission_error:
@@ -4096,6 +4249,7 @@ class OmniDrawPlugin(Star):
                 use_gif=use_gif,
                 frame_count=frame_count,
                 frame_duration_ms=frame_duration_ms,
+                camera=camera,
             )
             valid_results = [result for result in generation["results"] if self._get_image_result_url(result)]
             if not valid_results:
@@ -4125,7 +4279,8 @@ class OmniDrawPlugin(Star):
     async def tool_generate_image(
         self,
         event: AstrMessageEvent,
-        prompt: str,
+        prompt: str = "",
+        action: str = "",
         count: int = 1,
         aspect_ratio: str = "",
         size: str = "",
@@ -4138,11 +4293,13 @@ class OmniDrawPlugin(Star):
     ) -> str:
         """
         AI 画图 / GIF 动图工具。当用户要求绘图、改图、动态表情包或 GIF 时调用此工具。
+        用户让你「拍一张」某个物品、食物、房间、桌面、窗外风景、街景等、且画面里不需要你本人出镜时，也用它，不要用 generate_selfie。
         用户要 GIF、循环动画或动态表情时自主设 use_gif=true，在 prompt 描述连续动作及循环，不要改用视频工具。
         普通图片保持 use_gif=false。GIF 需要有 GIF 预览权限的 gpt-image-2.6-sunburst/flare Images 节点。
         若 GIF 节点不可用，解释失败原因，不自动改成静态图，也不要反复重新生成。
         Args:
             prompt (string): 图片提示词，描述主体、风格、场景、构图和细节。
+            action (string): prompt 的兼容别名，只在 prompt 为空时使用；正常请写 prompt。
             count (int): 图片数量。默认为 1。
             aspect_ratio (string): [已弃用] 宽高比例，例如 1:1、3:4、9:16、16:9；OpenAI 标准通道会按比例换算为 size，请优先直接传 size。
             size (string): 分辨率或尺寸参数，例如 1024x1024。
@@ -4153,6 +4310,7 @@ class OmniDrawPlugin(Star):
             frame_count (int): use_gif=true 时的帧数，2 至 16，默认 9；count 是 GIF 文件数量而非帧数。
             frame_duration_ms (int): use_gif=true 时每帧间隔毫秒，20 至 2000，默认 200。模型按 10ms 取整。
         """
+        prompt = str(prompt or "").strip() or str(action or "").strip()
         event = self._unwrap_tool_event(event)
         permission_error = self._permission_denied_message(event)
         if permission_error:
@@ -4219,6 +4377,31 @@ class OmniDrawPlugin(Star):
             if generation.get("leased_result_paths"):
                 self._release_cache_paths(generation["leased_result_paths"])
 
+    def _collect_tool_reference_images(
+        self, event: AstrMessageEvent, prompt: str = "", explicit: str = ""
+    ) -> List[str]:
+        """收集参考图：显式参数 > 事件消息 > 提示词里的临时文件路径。"""
+        refs: List[str] = []
+        for chunk in str(explicit or "").replace(";", ",").replace("，", ",").split(","):
+            item = chunk.strip().strip("\"'")
+            if item:
+                refs.append(item)
+        try:
+            refs.extend(self._get_event_images(event))
+        except Exception:
+            pass
+        if not refs:
+            for token in str(prompt or "").replace("\n", " ").split():
+                candidate = token.strip("\"'，。、,;()（）")
+                if "/AstrBot/data/temp/" in candidate or "media_image_" in candidate:
+                    refs.append(candidate)
+        seen, uniq = set(), []
+        for ref in refs:
+            if ref not in seen:
+                seen.add(ref)
+                uniq.append(ref)
+        return uniq
+
     @llm_tool(name="generate_video")
     async def tool_generate_video(
         self,
@@ -4228,6 +4411,7 @@ class OmniDrawPlugin(Star):
         aspect_ratio: str = "",
         size: str = "",
         extra_params: str = "",
+        reference_images: str = "",
     ) -> str:
         """
         AI 视频生成工具。当用户要求生成一段视频时调用。
@@ -4237,6 +4421,7 @@ class OmniDrawPlugin(Star):
             aspect_ratio (string): 宽高比例，例如 9:16、16:9、1:1。
             size (string): 分辨率或尺寸参数，例如 1280x720、1920x1080。
             extra_params (string): 附加参数，透传至底层视频引擎，格式为 --key value。
+            reference_images (string): 参考图路径或 URL，多个用逗号分隔。当前消息自带图片时可留空。
         """
         permission_error = self._permission_denied_message(event)
         if permission_error:
@@ -4244,7 +4429,73 @@ class OmniDrawPlugin(Star):
 
         try:
             count = self._normalize_count(count)
-            raw_refs = self._get_event_images(event)
+            raw_refs = self._collect_tool_reference_images(
+                event, prompt, reference_images
+            )
+            # 视频人设参考图兜底：视频工具原先只吃「当前消息」的图，
+            # 走 spawn_agent 子代理时事件里没有原图，必然拿到空列表。
+            # 这里按「提示词中提到的人设名 → 当前启用人设」补上，与生图链路一致。
+            try:
+                persona_refs = []
+                prompt_text = str(prompt or "")
+                for profile in (self.plugin_config.personas or []):
+                    profile_name = str(getattr(profile, "name", "") or "").strip()
+                    profile_refs = [
+                        str(ref)
+                        for ref in (getattr(profile, "ref_images", None) or [])
+                        if ref
+                    ]
+                    if profile_name and profile_name in prompt_text and profile_refs:
+                        persona_refs = profile_refs
+                        break
+                if not persona_refs:
+                    persona_refs = [
+                        str(ref)
+                        for ref in (self.plugin_config.persona_ref_images or [])
+                        if ref
+                    ]
+                if persona_refs:
+                    # 同一个人设挂了多张风格图（如 xxx.png 正常版 / xxx-q.png Q版）时，
+                    # 同时传两张会让模型左右为难，按提示词里是否点名 Q 版只取最匹配的一张。
+                    prompt_lower = prompt_text.lower()
+                    wants_q = any(
+                        key in prompt_lower
+                        for key in ("q版", "q-版", "q 版", "chibi", "二头身", "qstyle", "q style")
+                    )
+
+                    def _is_q_style(ref: str) -> bool:
+                        base = os.path.basename(str(ref)).lower()
+                        stem = os.path.splitext(base)[0]
+                        return (
+                            stem.endswith("-q")
+                            or stem.endswith("_q")
+                            or stem.endswith("q")
+                            or stem.startswith("q-")
+                            or "chibi" in stem
+                        )
+
+                    picked = [
+                        ref for ref in persona_refs if _is_q_style(ref) == wants_q
+                    ]
+                    if picked:
+                        persona_refs = picked[:1]
+                    else:
+                        persona_refs = persona_refs[:1]
+                    logger.info(
+                        f"[OmniDraw] 视频人设参考图选用: {os.path.basename(persona_refs[0])} "
+                        f"(Q版={wants_q})"
+                    )
+                    merged_refs = persona_refs + [str(ref) for ref in (raw_refs or [])]
+                    seen_refs = set()
+                    raw_refs = []
+                    for ref in merged_refs:
+                        if ref not in seen_refs:
+                            seen_refs.add(ref)
+                            raw_refs.append(ref)
+                    raw_refs = raw_refs[:MAX_VIDEO_REFERENCE_IMAGES]
+                    logger.info(f"[OmniDraw] 视频使用参考图 {len(raw_refs)} 张 (人设参考图已补入)")
+            except Exception as persona_exc:
+                logger.warning(f"[OmniDraw] 视频人设参考图读取失败: {persona_exc}")
             safe_refs = []
             if raw_refs:
                 needs_session = any(str(ref).startswith("http") for ref in raw_refs)

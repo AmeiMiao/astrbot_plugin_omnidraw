@@ -6,73 +6,167 @@ from typing import Optional
 from astrbot.api import logger
 from ..models import PluginConfig
 from ..constants import APIType
-try:
-    from ..providers.base import (
-        build_chat_completions_endpoint,
-        next_api_key,
-        read_response_text_limited,
-    )
-except ImportError:
-    # [patched] 兼容旧版 providers/base.py：旧版本没有 read_response_text_limited
-    from ..providers.base import build_chat_completions_endpoint, next_api_key
-
-    async def read_response_text_limited(response, max_bytes: int = 256 * 1024) -> str:
-        text = await response.text()
-        if max_bytes and len(text.encode("utf-8", errors="ignore")) > max_bytes:
-            raise ValueError(f"响应超过大小限制 {max_bytes // 1024}KB")
-        return text
+from ..providers.base import (
+    build_chat_completions_endpoint,
+    next_api_key,
+    normalize_base_url,
+    read_response_text_limited,
+)
 
 
 MAX_OPTIMIZER_RESPONSE_BYTES = 256 * 1024
 
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", flags=re.IGNORECASE | re.DOTALL)
+_JSON_OPEN_RE = re.compile(r"[\[{]")
+_TRAILING_COMMA_OBJ_RE = re.compile(r",\s*}")
+_TRAILING_COMMA_ARR_RE = re.compile(r",\s*]")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+_OPTIMIZER_PROMPT_FIELDS = (
+    "subject_appearance",
+    "clothing_and_accessories",
+    "pose_and_action",
+    "environment_and_scene",
+    "lighting_and_mood",
+    "technical_specs",
+    "realism_and_quality_guardrails",
+)
+
+UNIVERSAL_QUALITY_GUARDRAILS = (
+    "single coherent image, physically plausible perspective, natural proportions, believable camera distance, "
+    "realistic hands and fingers, no extra limbs, no warped joints, no broken anatomy, no duplicated face, "
+    "no doll-like symmetry, no waxy skin, no plastic skin, no excessive skin roughness, no excessive smoothing, "
+    "no greasy shine, no metallic reflections on skin, no over-sharpened pores, no HDR look, no surreal artifacts"
+)
+
+# 五大黄金预设矩阵
+STYLE_PRESETS = {
+    "手机日常原生感": {
+        "role": "a senior prompt editor for authentic everyday smartphone photography",
+        "subject": "ordinary real person or subject with believable proportions, relaxed candid expression, natural skin with balanced micro-texture, subtle pores only where appropriate, no beauty-retouch look, no exaggerated flaws",
+        "clothing": "everyday clothing with believable fabric weight, natural wrinkles, normal fit, practical styling, no fashion editorial exaggeration",
+        "environment": "specific everyday real-world place, lived-in but not messy, small natural background details, realistic object scale and depth",
+        "lighting": "available ambient light from windows, ceiling lights, street lights, or phone flash only when appropriate, soft imperfect shadows, no studio setup, no glossy HDR highlights",
+        "camera": "casual smartphone photo, natural colors, mild sensor noise, deep depth of field, normal autofocus, slight hand-held imperfection, no cinematic grading, no artificial bokeh",
+        "quality": "keep the scene casual and unposed, avoid showroom perfection, avoid over-clean backgrounds, keep surfaces and skin matte to naturally satin, never oily or reflective"
+    },
+    "自拍专用极致真实": {
+        "role": "an expert mobile selfie realism editor, portrait retoucher, and human anatomy quality controller",
+        "subject": "natural everyday human selfie, believable age and facial structure, preserved identity, normal facial asymmetry, relaxed candid micro-expression, clear natural eyes, healthy matte-to-satin skin, balanced fine skin texture, very subtle pores, no waxy smoothness, no gritty rough pores, no oily shine, no wet glossy skin, no plastic beauty filter",
+        "clothing": "casual daily outfit that fits the body naturally, realistic collar and shoulder structure, believable fabric folds, no floating fabric, no impossible neckline, no overly styled costume unless requested",
+        "environment": "ordinary daily-life background such as bedroom, bathroom mirror, elevator, hallway, cafe, street, office, campus, car interior, or home corner, real object scale, mild background clutter, not a studio set",
+        "lighting": "real available light from a window, ceiling lamp, screen glow, street light, or soft phone flash, gentle uneven illumination, realistic catchlights, natural shadows under nose and chin, no beauty dish, no glossy specular skin, no overexposure",
+        "camera": "front-facing smartphone selfie, natural arm-length framing, believable shoulder and neck geometry, slight wide-angle perspective without face distortion, normal crop from chest or shoulders, deep depth of field, unedited phone color, mild sensor noise, no professional retouching",
+        "quality": "strict anatomy guardrails: one head, one torso, two arms when visible, natural hand size, plausible fingers, no twisted wrists, no elongated arm, no broken shoulder, no extra teeth, no crossed eyes, no melted ears, no warped jaw, no uncanny symmetry, keep the selfie angle comfortable and physically possible"
+    },
+    "电影级光影大片": {
+        "role": "an elite cinematographer and high-end photographic prompt engineer",
+        "subject": "realistic subject with expressive but believable emotion, refined details, natural anatomy, cinematic presence without fantasy deformation",
+        "clothing": "intentional styling with accurate fabric material, weight, seams, wrinkles, and gravity-aware drape",
+        "environment": "specific cinematic real-world location with layered background depth, purposeful set details, atmospheric haze only when natural",
+        "lighting": "controlled cinematic lighting such as soft side light, motivated practical light, rim light, or warm sunset light, realistic shadow falloff, no overdone neon glow",
+        "camera": "professional photography or cinema still, accurate lens choice, controlled depth of field, refined color grade, high dynamic range without HDR artifacts",
+        "quality": "cinematic but physically grounded, no fantasy anatomy, no excessive bloom, no overly polished AI texture"
+    },
+    "日系插画大师": {
+        "role": "a master anime illustrator and visual novel background artist",
+        "subject": "high-quality anime character or subject, clean silhouette, expressive eyes, delicate but consistent features, readable emotion, no malformed hands",
+        "clothing": "detailed anime outfit with clear material logic, controlled folds, tasteful color accents, no cluttered unreadable details",
+        "environment": "beautiful Japanese illustration background, atmospheric but coherent scenery, believable perspective, detailed sky and architecture when relevant",
+        "lighting": "soft anime lighting, gentle rim light, transparent shadows, vivid but controlled color palette, no blown highlights",
+        "camera": "polished 2D illustration, clean linework, refined cel shading, high resolution, balanced composition",
+        "quality": "avoid extra fingers, duplicated limbs, inconsistent eye direction, broken perspective, messy line artifacts"
+    },
+    "日系插画+真实背景": {
+        "role": "a hybrid art director who composites a 2D anime character into a real photograph",
+        "subject": "the character is drawn as a high-quality Japanese anime illustration: clean confident lineart, flat cel shading with crisp shadow shapes, expressive anime eyes with simple highlights, delicate consistent features, readable emotion, no realistic skin pores, no photographic skin texture, no 3D render look",
+        "clothing": "anime-styled outfit rendered in the same 2D cel-shaded technique, clear material logic, controlled folds, tasteful color accents, crisp edges, no photoreal fabric micro-texture on the character",
+        "environment": "the background is a genuine photograph of a real everyday place: true materials, real wear and clutter, correct object scale, natural perspective, authentic photographic depth, no painted or illustrated background, no anime scenery, no cel shading in the background",
+        "lighting": "light comes from real sources in the photographed room and falls on the character consistently, but the character keeps 2D cel-shaded shadow shapes; the background keeps photographic highlight rolloff and sensor noise; one unified color temperature so the two layers belong together",
+        "camera": "composite image: 2D anime character on top of a real camera photograph, background shot on a normal phone or DSLR lens with natural depth of field, mild sensor noise and realistic focus falloff, character edges crisp and clean, no halftone, no visible cutout border",
+        "quality": "strict style separation: the character must never receive photographic skin texture or 3D shading, and the background must never receive lineart or cel shading; add believable contact shadows and a matched color grade so the character is not pasted on; avoid mixed rendering inside one area, avoid extra fingers, duplicated limbs, broken perspective"
+    },
+    "3D 潮玩盲盒": {
+        "role": "an expert 3D character modeler and product photography prompt engineer",
+        "subject": "cute collectible blind-box figure, chibi proportions, appealing face, clean sculpt, consistent toy anatomy, smooth resin or vinyl material",
+        "clothing": "stylized outfit with readable toy-scale details, neat seams, small accessories, coherent color design",
+        "environment": "minimal product photography setup, clean backdrop, simple display surface, no distracting clutter",
+        "lighting": "soft studio lighting, gentle rim light, realistic ambient occlusion, controlled highlights on resin, no harsh mirror reflections",
+        "camera": "3D product render, macro product photography angle, sharp focus, clean composition, high-quality material rendering",
+        "quality": "avoid melted toy parts, asymmetrical accidental defects, unreadable accessories, over-glossy plastic glare"
+    }
+}
+
+
+def _parse_optimizer_json(raw_content: str) -> object:
+    clean_json_str = raw_content.strip()
+    fenced_json = _FENCED_JSON_RE.fullmatch(clean_json_str)
+    if fenced_json:
+        clean_json_str = fenced_json.group(1).strip()
+
+    try:
+        return json.loads(clean_json_str)
+    except json.JSONDecodeError as original_error:
+        decoder = json.JSONDecoder()
+        matches = list(_JSON_OPEN_RE.finditer(clean_json_str))
+        for match in matches:
+            try:
+                candidate, _ = decoder.raw_decode(clean_json_str[match.start():])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(candidate, (dict, list)):
+                return candidate
+
+        for match in matches:
+            opener = match.group(0)
+            closer = "]" if opener == "[" else "}"
+            end_idx = clean_json_str.rfind(closer)
+            if end_idx < match.start():
+                continue
+            candidate = clean_json_str[match.start():end_idx + 1]
+            repaired_candidate = candidate.replace("\n", " ").replace("\r", "")
+            repaired_candidate = _TRAILING_COMMA_OBJ_RE.sub("}", repaired_candidate)
+            repaired_candidate = _TRAILING_COMMA_ARR_RE.sub("]", repaired_candidate)
+            try:
+                return json.loads(repaired_candidate)
+            except json.JSONDecodeError:
+                continue
+        raise original_error
+
+
+def _rescue_optimizer_fields(raw_content: str) -> dict:
+    fallback_item = {}
+    for key in _OPTIMIZER_PROMPT_FIELDS:
+        idx = raw_content.find(f'"{key}"')
+        if idx == -1:
+            continue
+        colon_idx = raw_content.find(":", idx)
+        if colon_idx == -1:
+            continue
+        quote_idx = raw_content.find('"', colon_idx)
+        if quote_idx == -1:
+            continue
+
+        next_key_idx = len(raw_content)
+        for other_key in _OPTIMIZER_PROMPT_FIELDS:
+            if other_key == key:
+                continue
+            other_idx = raw_content.find(f'"{other_key}"', quote_idx)
+            if other_idx != -1 and other_idx < next_key_idx:
+                next_key_idx = other_idx
+
+        raw_val = raw_content[quote_idx + 1:next_key_idx]
+        raw_val = raw_val.strip().rstrip("}").rstrip("]").rstrip(",").strip().rstrip('"')
+        raw_val = raw_val.replace('"', "'").replace("\n", " ")
+        if raw_val:
+            fallback_item[key] = raw_val
+    return fallback_item
+
 
 class PromptOptimizer:
-    _NO_PEOPLE_PATTERN = re.compile(
-        r"无人|没有人|不(?:要|得|能)?出现(?:任何)?(?:人|人物|角色)|不要人物|不要人像|"
-        r"纯(?:食物|静物|风景|房间|室内|场景)|只(?:拍|要)(?:食物|静物|景物)|"
-        r"\b(?:no people|no person|without people|without a person|empty room)\b",
-        re.IGNORECASE,
-    )
-    _PEOPLE_REQUEST_PATTERN = re.compile(
-        r"人物|人像|角色|女孩|女生|女人|男性|男人|男孩|小孩|儿童|老人|少女|少年|"
-        r"模特|厨师|店员|顾客|路人|摄影师|自拍|合影|(?:一个|一名|一位|两名|几名|一群)人|"
-        r"(?:她|他)(?:在|正|正在|做|穿|站|坐|躺|拿|看|笑|走|跑|吃|喝|端|切|炒|煮|拍|出镜)|"
-        r"(?:鲸鲸|大肥鱼|助理|本人)(?:本人)?(?:在|正|正在|出镜|站|坐|穿|拿|端|切|炒|煮)|"
-        r"我(?:在|正|要|穿|站|坐|躺)|手部|手拿|一只手|双手|手臂|胳膊|"
-        r"\b(?:person|people|portrait|selfie|girl|woman|man|boy|child|human|character|"
-        r"model|chef|waiter|bystander|she|he|her|his)\b",
-        re.IGNORECASE,
-    )
-    _ADDED_PEOPLE_PATTERN = re.compile(
-        r"(?:一名|一个|一位|年轻的?|年迈的?)?(?:女孩|女生|女人|男人|男孩|人物|角色|厨师|店员|顾客|路人)|"
-        r"(?:她|他)(?:在|正|正在|做|穿|站|坐|躺|拿|看|笑|走|跑|吃|喝|端|切|炒|煮|拍)|"
-        r"(?:脸|面孔|人脸|双手|一只手|手臂|胳膊)(?:出现在|伸入|进入|位于|靠近|拿着|端着)|"
-        r"\b(?:a|an|the|young|old|adult)\s+(?:young\s+|old\s+)?"
-        r"(?:woman|man|girl|boy|person|human|character|chef|cook|waiter|bystander)\b|"
-        r"\b(?:she|he|her|his)\b",
-        re.IGNORECASE,
-    )
-
     def __init__(self, config: PluginConfig):
         self.config = config
-
-    @classmethod
-    def _request_allows_people(cls, prompt: str) -> bool:
-        text = str(prompt or "")
-        if cls._NO_PEOPLE_PATTERN.search(text):
-            return False
-        return bool(cls._PEOPLE_REQUEST_PATTERN.search(text))
-
-    @classmethod
-    def _optimizer_added_people(cls, prompt: str) -> bool:
-        text = str(prompt or "")
-        text = re.sub(
-            r"\b(?:no|without)\s+(?:people|person|human|character)s?\b",
-            "",
-            text,
-            flags=re.IGNORECASE,
-        )
-        return bool(cls._ADDED_PEOPLE_PATTERN.search(text))
 
     async def optimize(self, raw_action: str, count: int = 1, session: Optional[aiohttp.ClientSession] = None, has_reference: bool = False, selfie: bool = False, external_camera: bool = False) -> list:
         if not getattr(self.config, "enable_optimizer", True):
@@ -93,7 +187,7 @@ class PromptOptimizer:
         api_key = next_api_key(
             provider.id,
             provider.api_keys,
-            scope=f"optimizer:{provider.api_type}:{provider.base_url}",
+            scope=f"optimizer:{provider.api_type}:{normalize_base_url(provider.base_url)}",
         )
         if not endpoint or not api_key:
             return [raw_action] * count
@@ -105,86 +199,8 @@ class PromptOptimizer:
         style_choice = getattr(self.config, "optimizer_style", "手机日常原生感")
         custom_prompt = getattr(self.config, "optimizer_custom_prompt", "").strip()
         custom_style_hint = custom_prompt
-        if custom_prompt and re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", custom_prompt):
+        if custom_prompt and _CJK_RE.search(custom_prompt):
             custom_style_hint = "the custom visual style described by the user, translated into natural English"
-
-        # 普通生图没有人物、也没有人物参考图时，副脑只能优化原有主体，不能凭空加人。
-        # 自拍与改图请求仍允许保留参考图里的人物。
-        _allow_people = bool(selfie or has_reference or self._request_allows_people(raw_action))
-
-        if _allow_people:
-            universal_quality_guardrails = (
-                "single coherent image, physically plausible perspective, natural proportions, believable camera distance, "
-                "realistic hands and fingers, no extra limbs, no warped joints, no broken anatomy, no duplicated face, "
-                "no doll-like symmetry, no waxy skin, no plastic skin, no excessive skin roughness, no excessive smoothing, "
-                "no greasy shine, no metallic reflections on skin, no over-sharpened pores, no HDR look, no surreal artifacts"
-            )
-        else:
-            universal_quality_guardrails = (
-                "single coherent image, physically plausible perspective, accurate object count, believable scale and distance, "
-                "natural materials and textures, no duplicated objects, no warped geometry, no floating items, "
-                "no unrequested foreground or background subjects, no person, no human figure, no character, "
-                "no face, no hand, no arm, no reflection or silhouette of a person, no text, no watermark, "
-                "no HDR look, no surreal artifacts"
-            )
-
-        # 五大黄金预设矩阵
-        STYLE_PRESETS = {
-            "手机日常原生感": {
-                "role": "a senior prompt editor for authentic everyday smartphone photography",
-                "subject": "ordinary real person or subject with believable proportions, relaxed candid expression, natural skin with balanced micro-texture, subtle pores only where appropriate, no beauty-retouch look, no exaggerated flaws",
-                "clothing": "everyday clothing with believable fabric weight, natural wrinkles, normal fit, practical styling, no fashion editorial exaggeration",
-                "environment": "specific everyday real-world place, lived-in but not messy, small natural background details, realistic object scale and depth",
-                "lighting": "available ambient light from windows, ceiling lights, street lights, or phone flash only when appropriate, soft imperfect shadows, no studio setup, no glossy HDR highlights",
-                "camera": "casual smartphone photo, natural colors, mild sensor noise, deep depth of field, normal autofocus, slight hand-held imperfection, no cinematic grading, no artificial bokeh",
-                "quality": "keep the scene casual and unposed, avoid showroom perfection, avoid over-clean backgrounds, keep surfaces and skin matte to naturally satin, never oily or reflective"
-            },
-            "自拍专用极致真实": {
-                "role": "an expert mobile selfie realism editor, portrait retoucher, and human anatomy quality controller",
-                "subject": "natural everyday human selfie, believable age and facial structure, preserved identity, normal facial asymmetry, relaxed candid micro-expression, clear natural eyes, healthy matte-to-satin skin, balanced fine skin texture, very subtle pores, no waxy smoothness, no gritty rough pores, no oily shine, no wet glossy skin, no plastic beauty filter",
-                "clothing": "casual daily outfit that fits the body naturally, realistic collar and shoulder structure, believable fabric folds, no floating fabric, no impossible neckline, no overly styled costume unless requested",
-                "environment": "ordinary daily-life background such as bedroom, bathroom mirror, elevator, hallway, cafe, street, office, campus, car interior, or home corner, real object scale, mild background clutter, not a studio set",
-                "lighting": "real available light from a window, ceiling lamp, screen glow, street light, or soft phone flash, gentle uneven illumination, realistic catchlights, natural shadows under nose and chin, no beauty dish, no glossy specular skin, no overexposure",
-                "camera": "front-facing smartphone selfie, natural arm-length framing, believable shoulder and neck geometry, slight wide-angle perspective without face distortion, normal crop from chest or shoulders, deep depth of field, unedited phone color, mild sensor noise, no professional retouching",
-                "quality": "strict anatomy guardrails: one head, one torso, two arms when visible, natural hand size, plausible fingers, no twisted wrists, no elongated arm, no broken shoulder, no extra teeth, no crossed eyes, no melted ears, no warped jaw, no uncanny symmetry, keep the selfie angle comfortable and physically possible"
-            },
-            "电影级光影大片": {
-                "role": "an elite cinematographer and high-end photographic prompt engineer",
-                "subject": "realistic subject with expressive but believable emotion, refined details, natural anatomy, cinematic presence without fantasy deformation",
-                "clothing": "intentional styling with accurate fabric material, weight, seams, wrinkles, and gravity-aware drape",
-                "environment": "specific cinematic real-world location with layered background depth, purposeful set details, atmospheric haze only when natural",
-                "lighting": "controlled cinematic lighting such as soft side light, motivated practical light, rim light, or warm sunset light, realistic shadow falloff, no overdone neon glow",
-                "camera": "professional photography or cinema still, accurate lens choice, controlled depth of field, refined color grade, high dynamic range without HDR artifacts",
-                "quality": "cinematic but physically grounded, no fantasy anatomy, no excessive bloom, no overly polished AI texture"
-            },
-            "日系插画大师": {
-                "role": "a master anime illustrator and visual novel background artist",
-                "subject": "high-quality anime character or subject, clean silhouette, expressive eyes, delicate but consistent features, readable emotion, no malformed hands",
-                "clothing": "detailed anime outfit with clear material logic, controlled folds, tasteful color accents, no cluttered unreadable details",
-                "environment": "beautiful Japanese illustration background, atmospheric but coherent scenery, believable perspective, detailed sky and architecture when relevant",
-                "lighting": "soft anime lighting, gentle rim light, transparent shadows, vivid but controlled color palette, no blown highlights",
-                "camera": "polished 2D illustration, clean linework, refined cel shading, high resolution, balanced composition",
-                "quality": "avoid extra fingers, duplicated limbs, inconsistent eye direction, broken perspective, messy line artifacts"
-            },
-            "日系插画+真实背景": {
-                "role": "a hybrid art director who combines a 2D Japanese anime character illustration with a photographic real-world background, keeping the two rendering styles cleanly separated",
-                "subject": "the main character is the exact person from the attached reference, drawn as a high-quality 2D Japanese anime illustration: clean lineart, flat cel-shaded colors with soft two-tone shadows, large expressive anime eyes, simplified but consistent facial features, stylized hair with clear highlight bands, slim anime proportions. NEVER photorealistic skin, NEVER 3D or CGI or semi-realistic rendering on the character. Even if the request says realistic or photorealistic, the character stays 2D anime, and that word applies only to the environment",
-                "clothing": "the outfit named in the request, drawn in the same anime style: clean outlines, cel-shaded folds, flat color blocks with two-tone shadow; never reuse the reference garment when the request names an outfit",
-                "environment": "the requested real-world scene shot photographically: true materials, natural wear, correct object scale, believable perspective, authentic depth of field, real textures and real light; never an anime or painted background",
-                "lighting": "photographic lighting on the scene with consistent direction and natural shadow falloff; the anime character is lit to match the scene: same light direction and color temperature, soft cel-shaded shadows on the character, subtle rim light so she sits naturally in the photo",
-                "camera": "composite image: the character is flat cel-shaded 2D anime illustration, the background and every object around her are real photography; clean lineart on the character with edges integrated into the photograph rather than pasted, photographic 35mm framing with natural sensor grain only in the background",
-                "quality": "strict subject and count fidelity, keep the two styles separate (character = 2D anime, environment = photograph), no mixing, no photorealistic skin on the character, no 3D or CGI look, no anime-style background"
-            },
-            "3D 潮玩盲盒": {
-                "role": "an expert 3D character modeler and product photography prompt engineer",
-                "subject": "cute collectible blind-box figure, chibi proportions, appealing face, clean sculpt, consistent toy anatomy, smooth resin or vinyl material",
-                "clothing": "stylized outfit with readable toy-scale details, neat seams, small accessories, coherent color design",
-                "environment": "minimal product photography setup, clean backdrop, simple display surface, no distracting clutter",
-                "lighting": "soft studio lighting, gentle rim light, realistic ambient occlusion, controlled highlights on resin, no harsh mirror reflections",
-                "camera": "3D product render, macro product photography angle, sharp focus, clean composition, high-quality material rendering",
-                "quality": "avoid melted toy parts, asymmetrical accidental defects, unreadable accessories, over-glossy plastic glare"
-            }
-        }
 
         # 动态组装
         if style_choice == "自定义模式" and custom_prompt:
@@ -200,17 +216,9 @@ class PromptOptimizer:
         else:
             style_data = STYLE_PRESETS.get(style_choice, STYLE_PRESETS["手机日常原生感"])
 
+        # [patched 2026-12-04] 有参考图时只锁定发色 / 发型 / 瞳色，衣服与其它细节放开
         _ref_rule = ""
         _rno = 7
-        if not _allow_people:
-            _ref_rule += (
-                "\n7. SUBJECT FIDELITY: the user did not request any person or character. "
-                "Do not add a person, human figure, character, cook, photographer, bystander, "
-                "reflection, silhouette, face, hand, arm, or other body part anywhere in the image. "
-                "Keep the requested food, objects, animals, room, landscape, or scenery as the only subjects. "
-                "Do not infer an unseen owner, maker, or observer, and leave clothing and human pose fields empty."
-            )
-            _rno = 8
         if has_reference:
             _ref_rule += (
                 "\n7. REFERENCE LOOK: an attached reference image defines who this character is. "
@@ -267,7 +275,7 @@ class PromptOptimizer:
   "environment_and_scene": "{style_data['environment']}",
   "lighting_and_mood": "{style_data['lighting']}",
   "technical_specs": "{style_data['camera']}",
-  "realism_and_quality_guardrails": "{style_data['quality']}; {universal_quality_guardrails}"
+  "realism_and_quality_guardrails": "{style_data['quality']}; {UNIVERSAL_QUALITY_GUARDRAILS}"
 }}"""
 
         if count == 1:
@@ -304,7 +312,7 @@ OUTPUT FORMAT:
         payload = {
             "model": self.config.optimizer_model or provider.model,
             "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": raw_action}],
-            "max_tokens": 12000 if count > 1 else 8000,
+            "max_tokens": 4000 if count > 1 else 2500,
             "temperature": 0.8,
             "response_format": {"type": "json_object"}
         }
@@ -316,153 +324,66 @@ OUTPUT FORMAT:
             close_session = True
 
         try:
-            try:
-                timeout_val = self.config.optimizer_timeout * (1.5 if count > 1 else 1.0)
-                logger.info(f"🧠 [副脑] 正在以【{style_choice}】风格重构提示词 (模型: {self.config.optimizer_model})")
+            timeout_val = aiohttp.ClientTimeout(total=self.config.optimizer_timeout * (1.5 if count > 1 else 1.0))
+            logger.info(f"🧠 [副脑] 正在以【{style_choice}】风格重构提示词 (模型: {payload['model']})")
 
-                async with session_obj.post(endpoint, headers=headers, json=payload, timeout=timeout_val) as resp:
-                    resp.raise_for_status()
-                    response_text = await read_response_text_limited(
-                        resp,
-                        max_bytes=MAX_OPTIMIZER_RESPONSE_BYTES,
-                    )
-                    data = json.loads(response_text)
+            async with session_obj.post(endpoint, headers=headers, json=payload, timeout=timeout_val) as resp:
+                resp.raise_for_status()
+                response_text = await read_response_text_limited(
+                    resp,
+                    max_bytes=MAX_OPTIMIZER_RESPONSE_BYTES,
+                )
+                data = json.loads(response_text)
 
-                    if isinstance(data, dict) and "choices" in data and len(data["choices"]) > 0:
-                        raw_content = data["choices"][0]["message"]["content"].strip()
+                if isinstance(data, dict) and "choices" in data and len(data["choices"]) > 0:
+                    raw_content = str(data["choices"][0].get("message", {}).get("content") or "").strip()
+                    if not raw_content:
+                        raise ValueError("副脑返回内容为空")
 
-                        items = []
-                        try:
-                            clean_json_str = raw_content.strip()
-                            fenced_json = re.fullmatch(
-                                r"```(?:json)?\s*(.*?)\s*```",
-                                clean_json_str,
-                                flags=re.IGNORECASE | re.DOTALL,
-                            )
-                            if fenced_json:
-                                clean_json_str = fenced_json.group(1).strip()
+                    try:
+                        prompt_data = _parse_optimizer_json(raw_content)
+                        if isinstance(prompt_data, list):
+                            items = prompt_data
+                        elif isinstance(prompt_data, dict):
+                            items = [prompt_data] if count == 1 else prompt_data.get("results", [])
+                            if not isinstance(items, list) or not items:
+                                raise ValueError("副脑返回 JSON 缺少有效提示词数组")
+                        else:
+                            raise ValueError("副脑返回 JSON 不是对象或数组")
+                    except Exception as e:
+                        logger.warning(f"⚠️ [副脑] 原生 JSON 解析失败, 启动无敌抢救模式... 错误: {e}")
+                        fallback_item = _rescue_optimizer_fields(raw_content)
+                        if fallback_item:
+                            items = [fallback_item]
+                            logger.info(f"🚑 [副脑] 抢救成功！已强行提取 {len(fallback_item)} 个字段。")
+                        else:
+                            raise ValueError("抢救模式未能提取到任何有效字段")
 
-                            try:
-                                prompt_data = json.loads(clean_json_str)
-                            except json.JSONDecodeError as original_error:
-                                prompt_data = None
-                                decoder = json.JSONDecoder()
-                                for match in re.finditer(r"[\[{]", clean_json_str):
-                                    try:
-                                        candidate, _ = decoder.raw_decode(clean_json_str[match.start():])
-                                    except json.JSONDecodeError:
-                                        continue
-                                    if isinstance(candidate, (dict, list)):
-                                        prompt_data = candidate
-                                        break
+                    results = []
+                    anti_collage = "single image, one natural coherent frame, no grid, no collage, no split screen, no multiple views"
 
-                                for match in re.finditer(r"[\[{]", clean_json_str):
-                                    if prompt_data is not None:
-                                        break
-                                    opener = match.group(0)
-                                    closer = "]" if opener == "[" else "}"
-                                    end_idx = clean_json_str.rfind(closer)
-                                    if end_idx < match.start():
-                                        continue
-                                    candidate = clean_json_str[match.start():end_idx + 1]
-                                    repaired_candidate = candidate.replace('\n', ' ').replace('\r', '')
-                                    repaired_candidate = re.sub(r',\s*}', '}', repaired_candidate)
-                                    repaired_candidate = re.sub(r',\s*]', ']', repaired_candidate)
-                                    for candidate_text in (candidate, repaired_candidate):
-                                        try:
-                                            prompt_data = json.loads(candidate_text)
-                                            break
-                                        except json.JSONDecodeError:
-                                            continue
-                                    if prompt_data is not None:
-                                        break
-                                if prompt_data is None:
-                                    raise original_error
+                    for item in items[:count]:
+                        if isinstance(item, dict):
+                            parts = [
+                                item[k].strip()
+                                for k in _OPTIMIZER_PROMPT_FIELDS
+                                if isinstance(item.get(k), str) and item[k].strip()
+                            ]
+                            master_prompt = _WHITESPACE_RE.sub(" ", f"{anti_collage}, " + ", ".join(parts))
+                            results.append(master_prompt)
 
-                            if isinstance(prompt_data, list):
-                                items = prompt_data
-                            elif isinstance(prompt_data, dict):
-                                if count == 1:
-                                    items = [prompt_data]
-                                else:
-                                    items = prompt_data.get("results", [])
-                            else:
-                                raise ValueError("副脑返回 JSON 不是对象或数组")
-                        except Exception as e:
-                            logger.warning(f"⚠️ [副脑] 原生 JSON 解析失败, 启动无敌抢救模式... 错误: {e}")
-                            fallback_item = {}
-                            keys = ["subject_appearance", "clothing_and_accessories", "pose_and_action", "environment_and_scene", "lighting_and_mood", "technical_specs", "realism_and_quality_guardrails"]
+                    if not results:
+                        raise ValueError("副脑未产出有效提示词")
 
-                            search_text = raw_content
-                            for key in keys:
-                                idx = search_text.find(f'"{key}"')
-                                if idx == -1:
-                                    continue
-                                colon_idx = search_text.find(':', idx)
-                                if colon_idx == -1:
-                                    continue
-                                quote_idx = search_text.find('"', colon_idx)
-                                if quote_idx == -1:
-                                    continue
+                    while len(results) < count:
+                        results.append(results[0])
 
-                                next_key_idx = len(search_text)
-                                for k in keys:
-                                    if k == key:
-                                        continue
-                                    k_idx = search_text.find(f'"{k}"', quote_idx)
-                                    if k_idx != -1 and k_idx < next_key_idx:
-                                        next_key_idx = k_idx
+                    logger.info(f"✨ [副脑] 成功重构并提取 {len(results[:count])} 组【{style_choice}】提示词！")
+                    return results[:count]
 
-                                raw_val = search_text[quote_idx + 1:next_key_idx]
-                                raw_val = raw_val.strip().rstrip('}').rstrip(']').rstrip(',').strip().rstrip('"')
-                                raw_val = raw_val.replace('"', "'").replace('\n', ' ')
-                                if raw_val:
-                                    fallback_item[key] = raw_val
-
-                            if fallback_item:
-                                items = [fallback_item]
-                                logger.info(f"🚑 [副脑] 抢救成功！已强行提取 {len(fallback_item)} 个字段。")
-                            else:
-                                raise ValueError("抢救模式未能提取到任何有效字段")
-
-                        results = []
-                        anti_collage = "single image, one natural coherent frame, no grid, no collage, no split screen, no multiple views"
-
-                        for item in items[:count]:
-                            if isinstance(item, dict):
-                                parts = []
-                                for k in ["subject_appearance", "clothing_and_accessories", "pose_and_action", "environment_and_scene", "lighting_and_mood", "technical_specs", "realism_and_quality_guardrails"]:
-                                    val = item.get(k, "")
-                                    if val and isinstance(val, str):
-                                        parts.append(val.strip())
-
-                                # [patched] 保留字段分段：出图模型读多段比读一整行逗号更准，
-                                # 也避免把用户写好的结构压平成一串。
-                                master_prompt = anti_collage + "\n\n" + "\n\n".join(parts)
-                                master_prompt = re.sub(r'[ \t]+', ' ', master_prompt)
-                                if not _allow_people and self._optimizer_added_people(master_prompt):
-                                    logger.warning(
-                                        "⚠️ [副脑] 原请求未要求人物，但优化结果新增了人物；"
-                                        "已丢弃该结果并回退到无人画面提示词。"
-                                    )
-                                    master_prompt = (
-                                        raw_action.strip()
-                                        + "\n\nNo people, no person, no human figure, no character, "
-                                        "no face, no hand, no arm, no reflection, no silhouette, "
-                                        "and no other human body part anywhere in the image."
-                                    )
-                                results.append(master_prompt)
-
-                        while len(results) < count:
-                            results.append(results[0] if results else raw_action)
-
-                        logger.info(f"✨ [副脑] 成功重构并提取 {len(results[:count])} 组【{style_choice}】提示词！")
-                        return results[:count]
-
-            except Exception as e:
-                logger.warning(f"⚠️ [副脑降级] ({str(e)})")
-                return [raw_action] * count
-
+            return [raw_action] * count
+        except Exception as e:
+            logger.warning(f"⚠️ [副脑降级] ({str(e)})")
             return [raw_action] * count
         finally:
             if close_session and session_obj is not None:
